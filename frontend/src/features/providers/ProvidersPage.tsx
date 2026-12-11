@@ -28,6 +28,7 @@ export function ProvidersPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [baseUrlInput, setBaseUrlInput] = useState("");
+  const [modelInput, setModelInput] = useState("");
   const [dockerError, setDockerError] = useState<string | null>(null);
   const [dockerSuccess, setDockerSuccess] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, ProviderTestResult>>({});
@@ -126,11 +127,13 @@ export function ProvidersPage() {
       providerId,
       apiKey,
       baseUrl,
+      modelOrVersion,
       configured,
     }: {
       providerId: string;
       apiKey?: string;
       baseUrl?: string;
+      modelOrVersion?: string;
       configured?: boolean;
     }) =>
       apiRequest(`/providers/${providerId}/configure`, {
@@ -138,6 +141,7 @@ export function ProvidersPage() {
         body: JSON.stringify({
           api_key: apiKey || undefined,
           base_url: baseUrl || undefined,
+          model_or_version: modelOrVersion || undefined,
           configured,
           is_enabled: true,
         }),
@@ -146,6 +150,7 @@ export function ProvidersPage() {
       setEditingId(null);
       setApiKeyInput("");
       setBaseUrlInput("");
+      setModelInput("");
       queryClient.invalidateQueries({ queryKey: ["providers"] });
       queryClient.invalidateQueries({ queryKey: ["provider-readiness"] });
     },
@@ -469,6 +474,13 @@ export function ProvidersPage() {
                           className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white"
                         />
                       )}
+                      <input
+                        type="text"
+                        placeholder={`Model (${p.model_or_version})`}
+                        value={modelInput}
+                        onChange={(e) => setModelInput(e.target.value)}
+                        className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white"
+                      />
                       <div className="flex gap-2">
                         <button
                           type="button"
@@ -477,6 +489,7 @@ export function ProvidersPage() {
                               providerId: p.provider_id,
                               apiKey: apiKeyInput,
                               baseUrl: baseUrlInput,
+                              modelOrVersion: modelInput,
                               configured: true,
                             })
                           }
@@ -500,7 +513,16 @@ export function ProvidersPage() {
                   <div className="flex items-center gap-3">
                     <button
                       type="button"
-                      onClick={() => setEditingId(editingId === p.provider_id ? null : p.provider_id)}
+                      onClick={() => {
+                        if (editingId === p.provider_id) {
+                          setEditingId(null);
+                        } else {
+                          setEditingId(p.provider_id);
+                          setModelInput(p.model_or_version);
+                          setBaseUrlInput(String(p.capabilities?.base_url ?? ""));
+                          setApiKeyInput("");
+                        }
+                      }}
                       className="inline-flex items-center gap-1 text-xs text-indigo-300 hover:underline"
                     >
                       <KeyRound className="h-3 w-3" /> Configure

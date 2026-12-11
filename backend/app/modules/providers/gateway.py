@@ -606,7 +606,11 @@ class ProviderGateway:
             if idx > 0 and not cfg.fallback_eligible:
                 continue
             try:
-                adapter = self.registry.get(provider_type, cfg.provider_id)
+                adapter = (
+                    self.registry.get(provider_type, cfg.provider_id)
+                    if self._custom_registry
+                    else _instantiate_live_adapter(cfg, settings, self.registry)
+                )
             except KeyError:
                 continue
 
@@ -678,8 +682,16 @@ def _instantiate_live_adapter(cfg: ProviderConfig, settings: Settings, reg: Prov
     caps = cfg.capabilities or {}
     base_url = str(caps.get("base_url") or "").strip()
     pid = cfg.provider_id
-    if pid == "ollama_local" and base_url:
-        return OllamaLLMProvider(base_url=base_url, model=cfg.model_or_version)
+    if pid == "ollama_local":
+        return OllamaLLMProvider(
+            base_url=base_url or settings.ollama_base_url,
+            model=cfg.model_or_version,
+        )
+    if pid == "gemini_primary" and cfg.model_or_version:
+        return GeminiLLMProvider(
+            api_key=_resolve_key(pid, settings),
+            model=cfg.model_or_version,
+        )
     if pid == "comfyui_image" and base_url:
         return ComfyUIImageProvider(base_url=base_url)
     if pid == "comfyui_video" and base_url:
