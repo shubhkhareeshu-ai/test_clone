@@ -1,0 +1,1 @@
+"""Stock media provider integrations."""

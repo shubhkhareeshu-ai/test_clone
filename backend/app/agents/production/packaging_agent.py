@@ -1,0 +1,106 @@
+"""Packaging Sub-Agent: creates CTR Thumbnail photo, SEO Title, Post Caption, Tags & Hashtags."""
+
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agents.base import AgentContract, AgentExecutionContext, persist_media_asset
+from app.core.exceptions import AppError
+from app.integrations.base import ImageRequest
+from app.integrations.image.providers import StubImageProvider
+from app.modules.brand_dna.models import BrandDnaVersion
+from app.modules.content.models import ContentJob, ScriptVersion
+from app.modules.production.models import PublishingPackage
+
+
+class PackagingAgent(AgentContract):
+    agent_id = "packaging_agent"
+    agent_version = "1.0"
+
+    def __init__(self, image_provider=None) -> None:
+        self.image_provider = image_provider or StubImageProvider("stub_image")
+
+    async def execute(
+        self,
+        db: AsyncSession,
+        task_input: dict[str, Any],
+        execution_context: AgentExecutionContext,
+    ) -> dict[str, Any]:
+        job = await db.scalar(select(ContentJob).where(ContentJob.id == execution_context.content_job_id))
+        if not job:
+            raise AppError("CONTENT_JOB_NOT_FOUND", "Content job not found.", status_code=404)
+
+        brand_dna = await db.scalar(
+            select(BrandDnaVersion).where(BrandDnaVersion.id == job.brand_dna_version_id)
+        )
+        script = await db.scalar(
+            select(ScriptVersion)
+            .where(ScriptVersion.content_job_id == job.id)
+            .order_by(ScriptVersion.version_number.desc())
+            .limit(1)
+        )
+        genre = (brand_dna.genre_topic if brand_dna else "") or "Tech"
+        aspect = "16:9" if job.format == "16:9" else "9:16"
+
+        thumb_prompt = f"High-CTR bold visual thumbnail for '{job.title}' ({genre}), high contrast"
+        thumb_out = await self.image_provider.generate(ImageRequest(prompt=thumb_prompt, aspect_ratio=aspect))
+        thumb_asset = await persist_media_asset(
+            db,
+            ctx=execution_context,
+            scene_id=None,
+            provider=thumb_out.get("provider_id", self.image_provider.provider_id),
+            asset_type="thumbnail",
+            filename="thumbnail.png",
+            data=thumb_out["image_bytes"],
+            mime_type="image/png",
+            prompt=thumb_prompt,
+            metadata_json={"overlay_text": job.title[:36].upper()},
+        )
+
+        # Build chapters for 5-min YouTube videos.
+        chapters: list[dict[str, str]] = []
+        if job.stream_type == "longform_5m" and script:
+            sec_list = script.script_content.get("sections", [])
+            t_sec = 0
+            for sec in sec_list:
+                mm, ss = divmod(t_sec, 60)
+                chapters.append({"timestamp": f"{mm:02d}:{ss:02d}", "title": str(sec.get("section", "Part"))})
+                t_sec += 45
+
+        clean_tag = "".join(ch for ch in genre.replace(" ", "") if ch.isalnum()) or "DeepDive"
+        hashtags = [f"#{clean_tag}", "#Explained", "#Shorts" if job.format == "9:16" else "#Documentary"]
+        tags = [genre.lower(), job.stream_type, "ai-researched", "faceless"]
+
+        seo_title = str(task_input.get("seo_title") or job.title[:95])
+        hook_line = script.hook if script else job.title
+        chapter_lines = "\n".join(f"{c['timestamp']} {c['title']}" for c in chapters)
+        post_caption = f"{hook_line}\n\n" + (f"Chapters:\n{chapter_lines}\n\n" if chapter_lines else "")
+        post_caption += " ".join(hashtags)
+
+        max_ver = await db.scalar(
+            select(func.coalesce(func.max(PublishingPackage.version_number), 0)).where(
+                PublishingPackage.content_job_id == job.id
+            )
+        )
+        pkg = PublishingPackage(
+            content_job_id=job.id,
+            version_number=int(max_ver or 0) + 1,
+            thumbnail_asset_id=thumb_asset.id,
+            seo_title=seo_title,
+            post_caption=post_caption.strip(),
+            tags=tags,
+            hashtags=hashtags,
+            chapters=chapters,
+        )
+        db.add(pkg)
+        await db.commit()
+        await db.refresh(pkg)
+
+        return {
+            "publishing_package_id": str(pkg.id),
+            "version_number": pkg.version_number,
+            "thumbnail_asset_id": str(thumb_asset.id),
+            "seo_title": pkg.seo_title,
+            "hashtags": pkg.hashtags,
+        }

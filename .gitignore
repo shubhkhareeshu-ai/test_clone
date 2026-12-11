@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.pytest_tmp/
+.ruff_cache/
+*.db
+*.db-*
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Environment & Secrets
+.env
+.env.local
+
+# Media / Temp / Runtime Object Storage
+backend/storage_objects/
+tmp/
+*.mp4
+*.mp3
+*.wav
