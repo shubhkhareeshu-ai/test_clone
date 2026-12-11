@@ -311,6 +311,31 @@ export interface PublishingPackage {
   hashtags: string[];
 }
 
+export interface RenderJobSummary {
+  id: string;
+  render_version: number;
+  output_profile: string;
+  output_asset_id: string | null;
+  processing_log: Record<string, unknown>;
+  status: string;
+}
+
+export interface MediaAssetItem {
+  id: string;
+  asset_type: string;
+  provider: string;
+  object_key: string;
+  mime_type?: string;
+  duration_sec?: number;
+  rights_status: string;
+  preview_url?: string;
+}
+
+export interface RendersResponse {
+  renders: RenderJobSummary[];
+  assets: MediaAssetItem[];
+}
+
 export interface ApprovalItem {
   id: string;
   content_job_id: string;

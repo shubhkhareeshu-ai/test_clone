@@ -9,9 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.exceptions import AppError
+from app.integrations.base import LLMRequest, SearchRequest
 from app.modules.content.models import ContentJob
 from app.modules.intelligence.models import ExternalContentItem, KnowledgeItem
 from app.modules.intelligence.sanitizer import canonicalize_url, sanitize_external_text
+from app.modules.providers.gateway import execute_live_or_none, parse_json_object
 from app.modules.research.models import ResearchClaim, ResearchDossier, ResearchSource
 
 
@@ -22,6 +24,7 @@ async def build_research_dossier(
     content_job_id: UUID,
     claims_override: list[dict[str, Any]] | None = None,
     reference_urls: list[str] | None = None,
+    force_live: bool = False,
 ) -> ResearchDossier:
     """Assemble a versioned, source-backed ResearchDossier for a ContentJob."""
     job = await db.scalar(
@@ -39,6 +42,9 @@ async def build_research_dossier(
     next_ver = int(max_ver or 0) + 1
 
     raw_claims: list[dict[str, Any]] = []
+    live_timeline: list[dict[str, str]] = [{"phase": "Current", "summary": job.title}]
+    live_summary: str | None = None
+
     if claims_override is not None:
         raw_claims = claims_override
     else:
@@ -97,6 +103,103 @@ async def build_research_dossier(
                 }
             )
 
+        # Live Google News RSS search + LLM synthesis when running live.
+        search_res = await execute_live_or_none(
+            db,
+            provider_type="search",
+            operation="topic_search",
+            call_fn=lambda p: p.search(SearchRequest(query=job.title, limit=5)),
+            content_job_id=job.id,
+            force_live=force_live,
+        )
+        rss_items = (search_res.result if search_res and isinstance(search_res.result, list) else [])
+        for item in rss_items[:4]:
+            url = str(item.get("url") or "").strip()
+            title = str(item.get("title") or "").strip()
+            if not url or not title:
+                continue
+            raw_claims.append(
+                {
+                    "claim_text": title,
+                    "claim_type": "news_report",
+                    "verification_status": "PARTIALLY_SUPPORTED",
+                    "confidence": 0.72,
+                    "sources": [
+                        {
+                            "url": url,
+                            "title": title,
+                            "note": str(item.get("published_at") or "Google News RSS"),
+                        }
+                    ],
+                }
+            )
+
+        if rss_items or job.user_concept_prompt:
+            sources_ctx = "\n".join(
+                f"- {i.get('title')} ({i.get('url')})" for i in rss_items[:5] if i.get("url")
+            )
+            prompt = (
+                f"Research topic: {job.title}\n"
+                f"Concept brief: {job.user_concept_prompt or 'General explainer'}\n"
+                f"Retrieved sources:\n{sources_ctx or 'None'}\n\n"
+                "Return strict JSON with keys: "
+                '{"research_summary": "...", "timeline": [{"phase": "...", "summary": "..."}], '
+                '"extra_claims": [{"claim_text": "...", "source_index": 0, "confidence": 0.75}]}'
+            )
+            llm_res = await execute_live_or_none(
+                db,
+                provider_type="llm",
+                operation="research_synthesis",
+                call_fn=lambda p: p.generate(
+                    LLMRequest(
+                        prompt=prompt,
+                        system_prompt="You are a meticulous fact-checking researcher.",
+                        max_tokens=900,
+                        temperature=0.3,
+                        response_schema={"type": "object"},
+                    )
+                ),
+                content_job_id=job.id,
+                force_live=force_live,
+            )
+            parsed = parse_json_object(llm_res.result.text) if llm_res else None
+            if parsed:
+                if parsed.get("research_summary"):
+                    live_summary = sanitize_external_text(str(parsed["research_summary"]))[:1500]
+                if isinstance(parsed.get("timeline"), list) and parsed["timeline"]:
+                    live_timeline = [
+                        {
+                            "phase": str(t.get("phase", "Phase"))[:60],
+                            "summary": sanitize_external_text(str(t.get("summary", "")))[:300],
+                        }
+                        for t in parsed["timeline"][:5]
+                        if isinstance(t, dict)
+                    ] or live_timeline
+                for ec in parsed.get("extra_claims") or []:
+                    if not isinstance(ec, dict) or not ec.get("claim_text"):
+                        continue
+                    src_idx = ec.get("source_index")
+                    linked_sources: list[dict[str, str]] = []
+                    if isinstance(src_idx, int) and 0 <= src_idx < len(rss_items):
+                        item = rss_items[src_idx]
+                        if item.get("url"):
+                            linked_sources.append(
+                                {
+                                    "url": str(item["url"]),
+                                    "title": str(item.get("title") or "Referenced Source"),
+                                    "note": "LLM-synthesized from live search",
+                                }
+                            )
+                    raw_claims.append(
+                        {
+                            "claim_text": str(ec["claim_text"]),
+                            "claim_type": "fact" if linked_sources else "hypothesis",
+                            "verification_status": "VERIFIED" if linked_sources else "UNVERIFIED",
+                            "confidence": min(0.95, float(ec.get("confidence", 0.7))),
+                            "sources": linked_sources,
+                        }
+                    )
+
     if not raw_claims:
         raw_claims.append(
             {
@@ -118,8 +221,11 @@ async def build_research_dossier(
         version_number=next_ver,
         research_question=f"What are the verified facts, timeline, and core insights behind: {job.title}?",
         topic_background=sanitize_external_text(job.user_concept_prompt or job.title),
-        research_summary=f"Compiled {len(raw_claims)} claims for '{job.title}' ({job.stream_type}).",
-        timeline=[{"phase": "Current", "summary": job.title}],
+        research_summary=(
+            live_summary
+            or f"Compiled {len(raw_claims)} claims for '{job.title}' ({job.stream_type})."
+        ),
+        timeline=live_timeline,
         knowledge_gaps=gaps,
         confidence=avg_conf,
         requires_human_review=needs_review,

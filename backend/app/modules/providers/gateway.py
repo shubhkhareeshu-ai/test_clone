@@ -1,6 +1,9 @@
 """Provider Execution Gateway, unconfigured-provider filtering, and Pre-flight Readiness Checker."""
 
 import base64
+import importlib.util
+import json
+import logging
 import shutil
 import time
 from collections.abc import Awaitable, Callable
@@ -67,6 +70,37 @@ class BudgetPolicy(StrEnum):
     PAUSE_FOR_APPROVAL = "PAUSE_FOR_APPROVAL"
     USE_APPROVED_FALLBACK = "USE_APPROVED_FALLBACK"
     WARN_ONLY = "WARN_ONLY"
+
+
+logger = logging.getLogger(__name__)
+
+
+def is_live_execution_enabled() -> bool:
+    """Return True during live server execution and False in isolated automated tests."""
+    return get_settings().app_env != "testing"
+
+
+def parse_json_object(raw_text: str) -> dict[str, Any] | None:
+    """Extract a JSON object cleanly from LLM output (tolerates markdown code fences)."""
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return None
+    try:
+        parsed = json.loads(text[start : end + 1])
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
 
 
 @dataclass
@@ -189,7 +223,11 @@ def is_provider_configured(cfg: ProviderConfig, settings: Settings | None = None
         return False, "Piper TTS not installed/enabled"
 
     if pid == "edge_tts_free":
-        if shutil.which("edge-tts") or caps.get("configured") is True:
+        if (
+            shutil.which("edge-tts")
+            or importlib.util.find_spec("edge_tts") is not None
+            or caps.get("configured") is True
+        ):
             return True, "Edge-TTS ready"
         return False, "edge-tts CLI not installed"
 
@@ -443,6 +481,7 @@ class ProviderGateway:
     """Routes provider calls ignoring unconfigured providers, enforcing budget & fallback."""
 
     def __init__(self, registry: ProviderRegistry | None = None, *, ignore_unconfigured: bool = True) -> None:
+        self._custom_registry = registry is not None
         self.registry = registry or build_default_registry()
         self.ignore_unconfigured = ignore_unconfigured
 
@@ -461,6 +500,9 @@ class ProviderGateway:
         agent_run_id: UUID | None = None,
     ) -> GatewayResult:
         await ensure_default_providers(db)
+        if not self._custom_registry:
+            await sync_persisted_provider_keys(db)
+            self.registry = build_default_registry()
         settings = get_settings()
         configs = (
             await db.scalars(
@@ -821,3 +863,35 @@ async def test_all_providers_live(
         "failed_count": len(results) - working,
         "results": results,
     }
+
+
+async def execute_live_or_none(
+    db: AsyncSession,
+    *,
+    provider_type: str,
+    operation: str,
+    call_fn: Callable[[Any], Awaitable[Any]],
+    content_job_id: UUID | None = None,
+    force_live: bool = False,
+    registry: ProviderRegistry | None = None,
+) -> GatewayResult | None:
+    """Execute via ProviderGateway when live mode is active; safely return None on fallback."""
+    if not force_live and not is_live_execution_enabled():
+        return None
+    gateway = ProviderGateway(registry=registry, ignore_unconfigured=True)
+    try:
+        return await gateway.execute(
+            db,
+            provider_type=provider_type,
+            operation=operation,
+            call_fn=call_fn,
+            content_job_id=content_job_id,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Live gateway skipped for %s/%s (%s); using deterministic fallback.",
+            provider_type,
+            operation,
+            exc,
+        )
+        return None

@@ -1,8 +1,11 @@
 """Production, scenes, EDL, renders, and packaging API routes."""
 
+import hashlib
+import hmac
+import time
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, UploadFile, status
+from fastapi import APIRouter, Depends, File, Query, Response, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,6 +17,7 @@ from app.agents.production.supervisor import (
     swap_scene_asset,
 )
 from app.api.dependencies import WorkspaceContext, require_role
+from app.config import get_settings
 from app.core.database import get_db
 from app.core.exceptions import AppError
 from app.core.permissions import WorkspaceRole
@@ -257,6 +261,38 @@ async def get_edl(
     )
 
 
+def _sign_asset_preview_url(asset_id: UUID, expires_in_sec: int = 3600) -> str:
+    exp = int(time.time()) + expires_in_sec
+    secret = get_settings().jwt_secret_key.encode("utf-8")
+    sig = hmac.new(secret, f"{asset_id}:{exp}".encode(), hashlib.sha256).hexdigest()
+    return f"/api/v1/assets/{asset_id}/preview?expires={exp}&sig={sig}"
+
+
+@router.get("/assets/{asset_id}/preview")
+async def get_asset_preview(
+    asset_id: UUID,
+    expires: int = Query(...),
+    sig: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+):
+    if int(time.time()) > expires:
+        raise AppError("PREVIEW_URL_EXPIRED", "Signed preview URL has expired.", status_code=403)
+    secret = get_settings().jwt_secret_key.encode("utf-8")
+    expected = hmac.new(secret, f"{asset_id}:{expires}".encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        raise AppError("INVALID_SIGNATURE", "Invalid signed preview signature.", status_code=403)
+
+    asset = await db.scalar(select(MediaAsset).where(MediaAsset.id == asset_id))
+    if not asset:
+        raise AppError("ASSET_NOT_FOUND", "Media asset not found.", status_code=404)
+    data = await get_storage_provider().get_bytes(asset.object_key)
+    return Response(
+        content=data,
+        media_type=asset.mime_type or "application/octet-stream",
+        headers={"Accept-Ranges": "bytes"},
+    )
+
+
 @router.get("/content/{content_id}/renders")
 async def get_renders(
     content_id: UUID,
@@ -291,7 +327,10 @@ async def get_renders(
                     "asset_type": a.asset_type,
                     "provider": a.provider,
                     "object_key": a.object_key,
+                    "mime_type": a.mime_type,
+                    "duration_sec": a.duration_sec,
                     "rights_status": a.rights_status,
+                    "preview_url": _sign_asset_preview_url(a.id),
                 }
                 for a in assets
             ],

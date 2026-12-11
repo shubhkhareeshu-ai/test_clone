@@ -1,7 +1,10 @@
 """Text-to-Speech provider adapters (ElevenLabs, OpenAI TTS, Stub)."""
 
+import asyncio
+import importlib.util
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -158,13 +161,18 @@ class EdgeTTSProvider:
 
     async def synthesize(self, request: TTSRequest) -> dict[str, Any]:
         exe = shutil.which("edge-tts")
-        if not exe:
+        if exe:
+            cmd_prefix = [exe]
+        elif importlib.util.find_spec("edge_tts") is not None:
+            cmd_prefix = [sys.executable, "-m", "edge_tts"]
+        else:
             raise ProviderCallError("outage", "edge-tts CLI is not installed (pip install edge-tts).")
         voice = request.voice_id if request.voice_id != "default" else self.default_voice
         with tempfile.TemporaryDirectory() as tmpdir:
             out_path = Path(tmpdir) / "voice.mp3"
-            proc = subprocess.run(
-                [exe, "--voice", voice, "--text", request.text, "--write-media", str(out_path)],
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                [*cmd_prefix, "--voice", voice, "--text", request.text, "--write-media", str(out_path)],
                 capture_output=True,
                 check=False,
             )

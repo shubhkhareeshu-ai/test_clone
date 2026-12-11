@@ -8,10 +8,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.exceptions import AppError
+from app.integrations.base import LLMRequest
 from app.modules.brand_dna.models import BrandDnaVersion
 from app.modules.content.models import ContentJob, ScriptVersion, StorytellingTechnique
 from app.modules.intelligence.models import ExternalContentItem
 from app.modules.intelligence.sanitizer import token_jaccard_similarity
+from app.modules.providers.gateway import execute_live_or_none, parse_json_object
 from app.modules.research.models import ResearchDossier
 from app.modules.strategy.models import StrategyVersion
 
@@ -105,6 +107,7 @@ async def generate_script_version(
     storytelling_pattern: str = "curiosity-gap",
     generate_alternative_hooks: bool = True,
     script_override_text: str | None = None,
+    force_live: bool = False,
 ) -> ScriptVersion:
     """Generate a versioned, claim-linked, originality-checked script for a ContentJob."""
     await ensure_storytelling_techniques(db)
@@ -138,11 +141,71 @@ async def generate_script_version(
     tone = (brand_dna.profile.get("tone_and_style") if brand_dna else None) or "Crisp and engaging"
     audience = (brand_dna.profile.get("target_audience") if brand_dna else None) or "Curious viewers"
 
+    hook = ""
+    sections: list[dict[str, Any]] = []
+    full_narration = ""
+    alt_hooks: list[str] = []
+
     if script_override_text:
         full_narration = script_override_text.strip()
         hook = full_narration.splitlines()[0]
         sections = [{"section": "custom", "narration": full_narration, "pattern_interrupt": False}]
-    elif job.stream_type == "longform_5m":
+    else:
+        claims_summary = "\n".join(
+            f"- [{c.verification_status}] {c.claim_text}" for c in claims[:6]
+        )
+        duration_hint = (
+            "5-minute faceless YouTube deep-dive (~650-750 spoken words in 6 sections)"
+            if job.stream_type == "longform_5m"
+            else "35-45 second high-retention Reel/Short (~95-120 spoken words in 3-4 punchy sections)"
+        )
+        prompt = (
+            f"Title: {job.title}\n"
+            f"Format: {duration_hint}\n"
+            f"Storytelling Pattern: {storytelling_pattern}\n"
+            f"Tone: {tone}\n"
+            f"Audience: {audience}\n"
+            f"Concept Prompt: {job.user_concept_prompt or job.title}\n"
+            f"Verified Claims:\n{claims_summary or '- No verified claims; stick to high-level concepts'}\n\n"
+            "Return strict JSON only:\n"
+            '{"hook": "opening line", "alternative_hooks": ["alt1", "alt2"], '
+            '"sections": [{"section": "name", "narration": "spoken text", "pattern_interrupt": true}]}'
+        )
+        llm_res = await execute_live_or_none(
+            db,
+            provider_type="llm",
+            operation="script_generation",
+            call_fn=lambda p: p.generate(
+                LLMRequest(
+                    prompt=prompt,
+                    system_prompt="You are a viral faceless video scriptwriter.",
+                    max_tokens=1800 if job.stream_type == "longform_5m" else 700,
+                    temperature=0.65,
+                    response_schema={"type": "object"},
+                )
+            ),
+            content_job_id=job.id,
+            force_live=force_live,
+        )
+        parsed = parse_json_object(llm_res.result.text) if llm_res else None
+        if parsed and isinstance(parsed.get("sections"), list) and parsed["sections"]:
+            parsed_secs = [
+                {
+                    "section": str(s.get("section", f"part_{i}"))[:60],
+                    "narration": str(s.get("narration", "")).strip(),
+                    "pattern_interrupt": bool(s.get("pattern_interrupt", i % 2 == 1)),
+                }
+                for i, s in enumerate(parsed["sections"], start=1)
+                if isinstance(s, dict) and str(s.get("narration", "")).strip()
+            ]
+            if parsed_secs:
+                sections = parsed_secs
+                hook = str(parsed.get("hook") or parsed_secs[0]["narration"]).strip()
+                full_narration = "\n\n".join(s["narration"] for s in sections)
+                if generate_alternative_hooks and isinstance(parsed.get("alternative_hooks"), list):
+                    alt_hooks = [str(h).strip() for h in parsed["alternative_hooks"][:3] if str(h).strip()]
+
+    if not sections and job.stream_type == "longform_5m":
         hook = (
             f"Everyone assumes {job.title} follows the old playbook — "
             f"until you look at what the latest evidence actually reveals."
@@ -183,7 +246,7 @@ async def generate_script_version(
             },
         ]
         full_narration = "\n\n".join(s["narration"] for s in sections)
-    else:
+    elif not sections:
         hook = f"Stop scrolling: one surprising truth about {job.title}."
         fact_snippet = claims[0].claim_text if claims else job.title
         sections = [
@@ -197,14 +260,11 @@ async def generate_script_version(
         ]
         full_narration = "\n\n".join(s["narration"] for s in sections)
 
-    alt_hooks = (
-        [
+    if not alt_hooks and generate_alternative_hooks:
+        alt_hooks = [
             f"What nobody tells you about {job.title}...",
             f"In the next few minutes, {job.title} will completely change how you see this space.",
         ]
-        if generate_alternative_hooks
-        else []
-    )
 
     # SCRIPT-08: Originality Guard against ingested external content items.
     external_texts = list((await db.scalars(select(ExternalContentItem.sanitized_text).limit(100))).all())

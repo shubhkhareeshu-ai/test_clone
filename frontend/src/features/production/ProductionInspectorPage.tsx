@@ -3,7 +3,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Clapperboard, Film, RefreshCw, ShieldCheck, Upload, XCircle } from "lucide-react";
 import { apiRequest } from "../../services/api";
 import { useAuthStore } from "../../stores/authStore";
-import type { ApprovalItem, ContentJob, PublishingPackage, SceneItem } from "../../types/api";
+import type {
+  ApprovalItem,
+  ContentJob,
+  PublishingPackage,
+  RendersResponse,
+  SceneItem,
+} from "../../types/api";
 
 export function ProductionInspectorPage() {
   const queryClient = useQueryClient();
@@ -29,6 +35,12 @@ export function ProductionInspectorPage() {
     retry: false,
   });
 
+  const { data: rendersData } = useQuery({
+    queryKey: ["job-renders", activeJobId],
+    queryFn: () => apiRequest<RendersResponse>(`/content/${activeJobId}/renders`),
+    enabled: Boolean(activeJobId),
+  });
+
   const { data: approvals = [] } = useQuery({
     queryKey: ["approvals"],
     queryFn: () => apiRequest<ApprovalItem[]>("/approvals"),
@@ -44,6 +56,7 @@ export function ProductionInspectorPage() {
       queryClient.invalidateQueries({ queryKey: ["content-jobs"] });
       queryClient.invalidateQueries({ queryKey: ["job-scenes", activeJobId] });
       queryClient.invalidateQueries({ queryKey: ["job-package", activeJobId] });
+      queryClient.invalidateQueries({ queryKey: ["job-renders", activeJobId] });
       queryClient.invalidateQueries({ queryKey: ["approvals"] });
     },
   });
@@ -53,6 +66,7 @@ export function ProductionInspectorPage() {
       apiRequest(`/scenes/${sceneId}/regenerate`, { method: "POST", body: JSON.stringify({}) }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["job-scenes", activeJobId] });
+      queryClient.invalidateQueries({ queryKey: ["job-renders", activeJobId] });
       queryClient.invalidateQueries({ queryKey: ["approvals"] });
     },
   });
@@ -84,6 +98,7 @@ export function ProductionInspectorPage() {
       body: formData,
     });
     queryClient.invalidateQueries({ queryKey: ["job-scenes", activeJobId] });
+    queryClient.invalidateQueries({ queryKey: ["job-renders", activeJobId] });
     queryClient.invalidateQueries({ queryKey: ["approvals"] });
   }
 
@@ -180,6 +195,76 @@ export function ProductionInspectorPage() {
                   </div>
                 </div>
               ))}
+            </div>
+          )}
+
+          {rendersData && rendersData.renders.length > 0 && (
+            <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/50 p-4 text-xs">
+              {(() => {
+                const latestRender = rendersData.renders[0];
+                const renderAsset = rendersData.assets.find((a) => a.id === latestRender.output_asset_id);
+                const thumbAsset = rendersData.assets.find((a) => a.asset_type === "thumbnail");
+                const voAsset = rendersData.assets.find((a) => a.asset_type === "voiceover");
+                const mode = String(latestRender.processing_log?.renderer_mode ?? "unknown");
+                const isRealMp4 = mode === "ffmpeg_rendered_mp4";
+
+                return (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-semibold text-white">
+                        Render Output v{latestRender.render_version} ({latestRender.output_profile})
+                      </div>
+                      <span
+                        className={`rounded px-2 py-0.5 text-[10px] font-medium ${
+                          isRealMp4
+                            ? "bg-emerald-500/15 text-emerald-300"
+                            : "bg-amber-500/15 text-amber-300"
+                        }`}
+                      >
+                        {mode}
+                      </span>
+                    </div>
+
+                    {isRealMp4 && renderAsset?.preview_url && (
+                      <div className="space-y-2">
+                        <video
+                          controls
+                          src={renderAsset.preview_url}
+                          className="max-h-72 w-full rounded-lg border border-slate-800 bg-black"
+                        />
+                        <a
+                          href={renderAsset.preview_url}
+                          download={`render_v${latestRender.render_version}.mp4`}
+                          className="inline-block text-indigo-300 hover:underline"
+                        >
+                          Download MP4
+                        </a>
+                      </div>
+                    )}
+
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      {thumbAsset?.preview_url && thumbAsset.provider !== "stub_image" && (
+                        <div>
+                          <div className="mb-1 text-[11px] text-slate-400">Generated Thumbnail</div>
+                          <img
+                            src={thumbAsset.preview_url}
+                            alt="Thumbnail preview"
+                            className="h-28 w-full rounded-lg border border-slate-800 object-cover"
+                          />
+                        </div>
+                      )}
+                      {voAsset?.preview_url && voAsset.provider !== "stub_tts" && (
+                        <div>
+                          <div className="mb-1 text-[11px] text-slate-400">
+                            Voiceover ({voAsset.provider})
+                          </div>
+                          <audio controls src={voAsset.preview_url} className="w-full" />
+                        </div>
+                      )}
+                    </div>
+                  </>
+                );
+              })()}
             </div>
           )}
 

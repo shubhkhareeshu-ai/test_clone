@@ -1,4 +1,4 @@
-"""Image Sub-Agent: generates custom scene images and thumbnail base art."""
+"""Image Sub-Agent: generates custom scene images via ProviderGateway + fallback."""
 
 from typing import Any
 
@@ -9,6 +9,7 @@ from app.agents.base import AgentContract, AgentExecutionContext, persist_media_
 from app.integrations.base import ImageRequest
 from app.integrations.image.providers import StubImageProvider
 from app.modules.production.models import Scene
+from app.modules.providers.gateway import execute_live_or_none
 
 
 class ImageAgent(AgentContract):
@@ -16,6 +17,7 @@ class ImageAgent(AgentContract):
     agent_version = "1.0"
 
     def __init__(self, image_provider=None) -> None:
+        self._explicit_provider = image_provider is not None
         self.image_provider = image_provider or StubImageProvider("stub_image")
 
     async def execute(
@@ -44,9 +46,22 @@ class ImageAgent(AgentContract):
         asset_ids: list[str] = []
         for scene in scenes:
             scene.status = "GENERATING"
-            out = await self.image_provider.generate(
-                ImageRequest(prompt=scene.generation_prompt, aspect_ratio=aspect_ratio)
-            )
+            req = ImageRequest(prompt=scene.generation_prompt, aspect_ratio=aspect_ratio)
+            out: dict[str, Any] | None = None
+            if not self._explicit_provider:
+                gw_res = await execute_live_or_none(
+                    db,
+                    provider_type="image",
+                    operation="scene_image_gen",
+                    call_fn=lambda p, r=req: p.generate(r),
+                    content_job_id=execution_context.content_job_id,
+                    force_live=bool(task_input.get("force_live")),
+                )
+                if gw_res and isinstance(gw_res.result, dict) and gw_res.result.get("image_bytes"):
+                    out = gw_res.result
+            if out is None:
+                out = await self.image_provider.generate(req)
+
             asset = await persist_media_asset(
                 db,
                 ctx=execution_context,

@@ -133,7 +133,12 @@ async def run_qa_gatekeeper(
             f"Render profile {render.output_profile} != expected {expected_profile}.",
         )
     else:
-        add_check("resolution_and_format", "PASS", f"Verified {render.output_profile} render.")
+        render_mode = (render.processing_log or {}).get("renderer_mode", "unknown")
+        add_check(
+            "resolution_and_format",
+            "PASS",
+            f"Verified {render.output_profile} render ({render_mode}).",
+        )
 
     # 9. Copyright & asset rights
     unverified_rights = [a for a in assets if a.rights_status != "VALIDATED"]
