@@ -100,8 +100,10 @@ async def list_intelligence_sources(db: AsyncSession, workspace_id: UUID) -> lis
 
 
 async def _fetch_rss_feed(url: str) -> list[dict[str, Any]]:
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        resp = await client.get(url)
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+        resp = await client.get(
+            url, headers={"User-Agent": "Mozilla/5.0 (compatible; AutonomousMediaStudio/1.0)"}
+        )
         resp.raise_for_status()
     root = ElementTree.fromstring(resp.text)
     items: list[dict[str, Any]] = []

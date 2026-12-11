@@ -156,19 +156,27 @@ class WikimediaCommonsProvider:
         self._timeout = timeout_sec
 
     async def search_clips(self, request: StockMediaRequest) -> list[dict[str, Any]]:
+        headers = {
+            "User-Agent": (
+                "AutonomousMediaStudio/1.0 "
+                "(https://github.com/shubhkhareeshu-ai/test_clone; studio@example.com)"
+            )
+        }
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
+            async with httpx.AsyncClient(timeout=self._timeout, follow_redirects=True) as client:
                 resp = await client.get(
                     "https://commons.wikimedia.org/w/api.php",
                     params={
                         "action": "query",
-                        "list": "search",
-                        "srsearch": f"{request.query} filetype:video",
-                        "srnamespace": 6,
-                        "srlimit": request.limit,
+                        "generator": "search",
+                        "gsrsearch": f"{request.query} filetype:video",
+                        "gsrnamespace": 6,
+                        "gsrlimit": request.limit,
+                        "prop": "imageinfo",
+                        "iiprop": "url|size|mime",
                         "format": "json",
                     },
-                    headers={"User-Agent": "AutonomousMediaStudio/1.0"},
+                    headers=headers,
                 )
         except (httpx.TimeoutException, httpx.ConnectError) as exc:
             raise ProviderCallError("outage", f"Wikimedia unreachable: {exc}") from exc
@@ -182,17 +190,26 @@ class WikimediaCommonsProvider:
                 resp.status_code,
             )
 
-        hits = resp.json().get("query", {}).get("search") or []
-        return [
-            {
-                "external_id": f"wm-{h.get('pageid')}",
-                "provider_id": self.provider_id,
-                "url": f"https://commons.wikimedia.org/wiki/{str(h.get('title', '')).replace(' ', '_')}",
-                "width": 1920 if request.aspect_ratio == "16:9" else 1080,
-                "height": 1080 if request.aspect_ratio == "16:9" else 1920,
-                "duration_sec": 6,
-                "licence": "Creative Commons / Public Domain",
-                "title": h.get("title", ""),
-            }
-            for h in hits
-        ]
+        pages = (resp.json().get("query", {}).get("pages") or {}).values()
+        clips: list[dict[str, Any]] = []
+        for p in pages:
+            infos = p.get("imageinfo") or []
+            direct_url = infos[0].get("url") if infos else None
+            fallback_url = (
+                f"https://commons.wikimedia.org/wiki/{str(p.get('title', '')).replace(' ', '_')}"
+            )
+            clips.append(
+                {
+                    "external_id": f"wm-{p.get('pageid')}",
+                    "provider_id": self.provider_id,
+                    "url": direct_url or fallback_url,
+                    "width": (infos[0].get("width") if infos else None)
+                    or (1920 if request.aspect_ratio == "16:9" else 1080),
+                    "height": (infos[0].get("height") if infos else None)
+                    or (1080 if request.aspect_ratio == "16:9" else 1920),
+                    "duration_sec": 6,
+                    "licence": "Creative Commons / Public Domain",
+                    "title": p.get("title", ""),
+                }
+            )
+        return clips

@@ -32,10 +32,16 @@ class GoogleNewsRSSSearchProvider:
         self._timeout = timeout_sec
 
     async def search(self, request: SearchRequest) -> list[dict[str, Any]]:
-        params = {"q": request.query, "hl": request.language, "gl": "IN", "ceid": "IN:en"}
+        lang = "en-IN" if request.language == "en" else request.language
+        params = {"q": request.query, "hl": lang, "gl": "IN", "ceid": "IN:en"}
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; AutonomousMediaStudio/1.0)"}
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                resp = await client.get("https://news.google.com/rss/search", params=params)
+            async with httpx.AsyncClient(timeout=self._timeout, follow_redirects=True) as client:
+                resp = await client.get(
+                    "https://news.google.com/rss/search",
+                    params=params,
+                    headers=headers,
+                )
         except (httpx.TimeoutException, httpx.ConnectError) as exc:
             raise ProviderCallError("timeout", f"RSS search failed: {exc}") from exc
 
@@ -45,6 +51,8 @@ class GoogleNewsRSSSearchProvider:
             raise ProviderCallError(
                 "invalid_response", f"RSS error ({resp.status_code}): {resp.text[:200]}", resp.status_code
             )
+        if not resp.text.strip():
+            raise ProviderCallError("invalid_response", "RSS endpoint returned empty body.")
 
         root = ElementTree.fromstring(resp.text)
         results: list[dict[str, Any]] = []
