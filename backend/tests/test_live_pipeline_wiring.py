@@ -13,6 +13,7 @@ from app.modules.channels.schemas import ChannelCreateRequest
 from app.modules.channels.service import create_channel
 from app.modules.content.script_service import generate_script_version
 from app.modules.content.service import create_content_job_from_concept
+from app.modules.opportunities.service import discover_opportunities
 from app.modules.providers import gateway as gw_mod
 from app.modules.research.service import build_research_dossier
 from app.modules.users.models import User, Workspace, WorkspaceMember
@@ -128,6 +129,35 @@ async def test_live_research_script_voiceover_packaging_wiring(
     pkg_out = await PackagingAgent().execute(db_session, {"force_live": True}, ctx)
     assert pkg_out["seo_title"] == "Live Edge AI Title"
     assert "#EdgeAI" in pkg_out["hashtags"]
+
+    # Live trending opportunity discovery (Google News RSS + Google Trends + LLM)
+    async def fake_opp_live(db, *, provider_type, operation, call_fn, **_kwargs):
+        if provider_type == "search":
+            return gw_mod.GatewayResult(
+                provider_id="google_news_rss",
+                result=[{"title": "New AI Chip Breakthrough", "url": "https://example.org/chip"}],
+            )
+        if provider_type == "llm" and operation == "opportunity_synthesis":
+            payload = (
+                '{"opportunities": [{"topic": "Why New AI Chips Change Edge Devices", '
+                '"category": "breaking_trend", "recommended_format": "longform_5m", '
+                '"source_url": "https://example.org/chip", "timeliness": 0.95}]}'
+            )
+            return gw_mod.GatewayResult(provider_id="ollama_local", result=SimpleNamespace(text=payload))
+        return None
+
+    async def fake_trends(*_args, **_kwargs):
+        return [{"title": "Edge NPU", "url": "https://trends.google.com/trending/rss?geo=IN"}]
+
+    monkeypatch.setattr("app.modules.opportunities.service.execute_live_or_none", fake_opp_live)
+    monkeypatch.setattr("app.modules.opportunities.service.fetch_google_trends_rss", fake_trends)
+
+    opps = await discover_opportunities(
+        db_session, workspace_id=ws.id, channel_id=ch.id, force_live=True
+    )
+    assert len(opps) == 1
+    assert opps[0].topic == "Why New AI Chips Change Edge Devices"
+    assert opps[0].opportunity_score > 70.0
 
 
 async def test_renders_preview_url_and_signed_asset_endpoint(client: AsyncClient) -> None:

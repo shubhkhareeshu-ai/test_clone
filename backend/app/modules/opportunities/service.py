@@ -2,17 +2,25 @@
 
 from typing import Any
 from uuid import UUID
+from xml.etree import ElementTree
 
+import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppError
+from app.integrations.base import LLMRequest, SearchRequest
 from app.modules.brand_dna.models import BrandDnaVersion
 from app.modules.channels.models import Channel
 from app.modules.content.models import ContentJob
 from app.modules.intelligence.models import KnowledgeItem
-from app.modules.intelligence.sanitizer import token_jaccard_similarity
+from app.modules.intelligence.sanitizer import sanitize_external_text, token_jaccard_similarity
 from app.modules.opportunities.models import ContentOpportunity
+from app.modules.providers.gateway import (
+    execute_live_or_none,
+    is_live_execution_enabled,
+    parse_json_object,
+)
 
 DEFAULT_OPPORTUNITY_WEIGHTS: dict[str, float] = {
     "niche_relevance": 0.25,
@@ -34,6 +42,26 @@ def compute_weighted_score(components: dict[str, float], weights: dict[str, floa
     return round(score * 100.0, 2)
 
 
+async def fetch_google_trends_rss(geo: str = "IN", limit: int = 8) -> list[dict[str, str]]:
+    """Fetch current Google Trends daily RSS items (zero-key public endpoint)."""
+    url = f"https://trends.google.com/trending/rss?geo={geo}"
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+            resp = await client.get(url, headers={"User-Agent": "AutonomousMediaStudio/1.0"})
+        if resp.status_code >= 400:
+            return []
+        root = ElementTree.fromstring(resp.text)
+        items: list[dict[str, str]] = []
+        for el in root.findall("./channel/item")[:limit]:
+            title = sanitize_external_text((el.findtext("title") or "").strip())
+            link = (el.findtext("link") or url).strip()
+            if title:
+                items.append({"title": title, "url": link, "source": f"google_trends_{geo}"})
+        return items
+    except Exception:
+        return []
+
+
 async def discover_opportunities(
     db: AsyncSession,
     *,
@@ -41,8 +69,9 @@ async def discover_opportunities(
     channel_id: UUID,
     weights: dict[str, float] | None = None,
     candidates_override: list[dict[str, Any]] | None = None,
+    force_live: bool = False,
 ) -> list[ContentOpportunity]:
-    """Generate and rank content opportunities from channel intelligence & Brand DNA."""
+    """Generate and rank content opportunities from live feeds, LLM, intelligence, & Brand DNA."""
     channel = await db.scalar(
         select(Channel).where(Channel.id == channel_id, Channel.workspace_id == workspace_id)
     )
@@ -62,6 +91,7 @@ async def discover_opportunities(
     restricted = [
         str(t).lower() for t in (latest_dna.profile.get("restricted_topics", []) if latest_dna else [])
     ]
+    audience = (latest_dna.profile.get("target_audience") if latest_dna else None) or "Curious viewers"
 
     past_titles = list(
         (
@@ -83,7 +113,7 @@ async def discover_opportunities(
                 .limit(10)
             )
         ).all()
-        raw_candidates = [
+        raw_candidates: list[dict[str, Any]] = [
             {
                 "topic": k.claim_text[:220],
                 "category": "emerging_trend",
@@ -101,6 +131,105 @@ async def discover_opportunities(
             }
             for k in knowledge_rows
         ]
+
+        if is_live_execution_enabled() or force_live:
+            search_res = await execute_live_or_none(
+                db,
+                provider_type="search",
+                operation="trend_search",
+                call_fn=lambda p: p.search(SearchRequest(query=channel.current_genre, limit=6)),
+                force_live=force_live,
+            )
+            news_items = (
+                search_res.result if search_res and isinstance(search_res.result, list) else []
+            )
+            trend_items = await fetch_google_trends_rss(geo="IN", limit=6)
+
+            headlines_ctx = "\n".join(
+                f"- [News] {sanitize_external_text(str(i.get('title', '')))} ({i.get('url', '')})"
+                for i in news_items[:6]
+                if i.get("title")
+            )
+            trends_ctx = "\n".join(f"- [GoogleTrend] {t['title']}" for t in trend_items[:6])
+            llm_prompt = (
+                f"Channel Genre: {channel.current_genre}\n"
+                f"Target Audience: {audience}\n"
+                f"Avoid already covered titles: {past_titles[:10]}\n"
+                f"Live News:\n{headlines_ctx or 'None'}\n"
+                f"Live Google Trends:\n{trends_ctx or 'None'}\n\n"
+                "Generate 4 high-retention video topic opportunities for this channel as strict JSON:\n"
+                '{"opportunities": [{"topic": "...", "category": "breaking_trend", '
+                '"recommended_format": "longform_5m", "source_url": "...", '
+                '"niche_relevance": 0.9, "audience_relevance": 0.85, "timeliness": 0.9, '
+                '"competition_gap": 0.75}]}'
+            )
+            llm_res = await execute_live_or_none(
+                db,
+                provider_type="llm",
+                operation="opportunity_synthesis",
+                call_fn=lambda p: p.generate(
+                    LLMRequest(
+                        prompt=llm_prompt,
+                        system_prompt="You are a YouTube & Instagram Reels trend strategist.",
+                        max_tokens=800,
+                        temperature=0.5,
+                        response_schema={"type": "object"},
+                    )
+                ),
+                force_live=force_live,
+            )
+            parsed = parse_json_object(llm_res.result.text) if llm_res else None
+            llm_opps = parsed.get("opportunities") if isinstance(parsed, dict) else None
+
+            if isinstance(llm_opps, list) and llm_opps:
+                for item in llm_opps[:6]:
+                    if not isinstance(item, dict) or not str(item.get("topic", "")).strip():
+                        continue
+                    fmt = str(item.get("recommended_format", "longform_5m"))
+                    if fmt not in {"longform_5m", "short_60s"}:
+                        fmt = "longform_5m"
+                    src_url = str(item.get("source_url") or "")
+                    llm_pid = llm_res.provider_id if llm_res else "llm"
+                    raw_candidates.append(
+                        {
+                            "topic": sanitize_external_text(str(item["topic"]))[:220],
+                            "category": str(item.get("category", "breaking_trend"))[:40],
+                            "recommended_format": fmt,
+                            "evidence": [{"url": src_url, "source": llm_pid}],
+                            "components": {
+                                "niche_relevance": float(item.get("niche_relevance", 0.88)),
+                                "audience_relevance": float(item.get("audience_relevance", 0.85)),
+                                "timeliness": float(item.get("timeliness", 0.90)),
+                                "originality_potential": 0.82,
+                                "research_feasibility": 0.85,
+                                "competition_gap": float(item.get("competition_gap", 0.75)),
+                                "strategic_alignment": 0.85,
+                            },
+                        }
+                    )
+            else:
+                for idx, n in enumerate(news_items[:4], start=1):
+                    title = sanitize_external_text(str(n.get("title", "")).strip())
+                    if not title:
+                        continue
+                    raw_candidates.append(
+                        {
+                            "topic": title[:220],
+                            "category": "breaking_trend",
+                            "recommended_format": "short_60s" if idx % 2 == 0 else "longform_5m",
+                            "evidence": [{"url": n.get("url", ""), "source": "google_news_rss"}],
+                            "components": {
+                                "niche_relevance": 0.85,
+                                "audience_relevance": 0.8,
+                                "timeliness": 0.92,
+                                "originality_potential": 0.75,
+                                "research_feasibility": 0.85,
+                                "competition_gap": 0.7,
+                                "strategic_alignment": 0.8,
+                            },
+                        }
+                    )
+
         if not raw_candidates:
             raw_candidates = [
                 {
