@@ -57,6 +57,10 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:3b"
     comfyui_base_url: str = "http://127.0.0.1:8188"
+    comfyui_wan_unet: str = "wan2.1_t2v_1.3B_bf16.safetensors"
+    comfyui_wan_clip: str = "umt5_xxl_fp8_e4m3fn_scaled.safetensors"
+    comfyui_wan_vae: str = "wan_2.1_vae.safetensors"
+    comfyui_wan_workflow_path: str = ""
     enable_ollama: bool = False
     enable_comfyui: bool = False
     enable_piper_tts: bool = False

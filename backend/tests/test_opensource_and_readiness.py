@@ -8,6 +8,7 @@ from app.integrations.base import (
     LLMRequest,
     StockMediaProvider,
     TTSProvider,
+    VideoGenerationRequest,
     VideoProvider,
 )
 from app.integrations.image.providers import ComfyUIImageProvider, PollinationsImageProvider
@@ -220,3 +221,129 @@ async def test_encrypted_key_persistence_and_live_provider_test_endpoint(client,
     assert all_res.json()["data"]["working_count"] >= 1
 
     set_runtime_provider_key("groq_free", "")
+
+
+async def test_comfyui_video_local_capability_and_wan21_workflow_polling(client, monkeypatch):
+    headers = await _auth_headers(client, "comfy-wan@example.com")
+
+    # comfyui_video must expose capabilities.local == True so UI renders Local URL input
+    providers_list = (await client.get("/api/v1/providers", headers=headers)).json()["data"]
+    comfy_row = next(p for p in providers_list if p["provider_id"] == "comfyui_video")
+    assert comfy_row["capabilities"].get("local") is True
+
+    cfg_resp = await client.patch(
+        "/api/v1/providers/comfyui_video/configure",
+        headers=headers,
+        json={
+            "base_url": "http://127.0.0.1:8188",
+            "model_or_version": "wan2.1_t2v_1.3B_bf16.safetensors",
+            "configured": True,
+        },
+    )
+    assert cfg_resp.status_code == 200
+    assert cfg_resp.json()["data"]["is_configured"] is True
+
+    # Verify default Wan 2.1 workflow graph & placeholder substitution
+    provider = ComfyUIVideoProvider(
+        base_url="http://127.0.0.1:8188",
+        unet_name="wan2.1_t2v_1.3B_bf16.safetensors",
+        timeout_sec=30.0,
+        poll_interval_sec=0.01,
+    )
+    wf_16_9 = provider.build_workflow(
+        VideoGenerationRequest(prompt="Futuristic robot city", duration_sec=5.0, aspect_ratio="16:9"),
+        seed=42,
+    )
+    prompt_graph = wf_16_9["prompt"]
+    assert prompt_graph["1"]["class_type"] == "UNETLoader"
+    assert prompt_graph["2"]["inputs"]["type"] == "wan"
+    assert prompt_graph["6"]["inputs"] == {"width": 832, "height": 480, "length": 81, "batch_size": 1}
+    assert prompt_graph["11"]["class_type"] == "SaveVideo"
+
+    # Custom template substitution
+    custom_provider = ComfyUIVideoProvider(
+        workflow_template={
+            "1": {
+                "class_type": "CustomWan",
+                "inputs": {"text": "{{PROMPT}}", "w": "{{WIDTH}}", "len": "{{LENGTH}}"},
+            }
+        },
+        poll_interval_sec=0.01,
+    )
+    wf_custom = custom_provider.build_workflow(
+        VideoGenerationRequest(prompt="Ocean waves", duration_sec=4.0, aspect_ratio="9:16"),
+        seed=7,
+    )
+    assert wf_custom["prompt"]["1"]["inputs"]["text"] == "Ocean waves"
+    assert wf_custom["prompt"]["1"]["inputs"]["w"] == 480
+    assert wf_custom["prompt"]["1"]["inputs"]["len"] == 65
+
+    # Mock ComfyUI /prompt -> /history/{prompt_id} polling -> /view MP4 download
+    history_calls = 0
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 4096
+
+    class FakeResp:
+        def __init__(self, status_code: int, json_data=None, content: bytes = b""):
+            self.status_code = status_code
+            self._json = json_data
+            self.content = content
+            self.text = ""
+
+        def json(self):
+            return self._json
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None):
+            assert url.endswith("/prompt")
+            assert "1" in json["prompt"]
+            return FakeResp(200, {"prompt_id": "wan-job-123"})
+
+        async def get(self, url, params=None):
+            nonlocal history_calls
+            if url.endswith("/history/wan-job-123"):
+                history_calls += 1
+                if history_calls == 1:
+                    return FakeResp(200, {})
+                return FakeResp(
+                    200,
+                    {
+                        "wan-job-123": {
+                            "status": {"completed": True, "status_str": "success"},
+                            "outputs": {
+                                "11": {
+                                    "videos": [
+                                        {
+                                            "filename": "ComfyUI_Wan_00001.mp4",
+                                            "subfolder": "ai_studio",
+                                            "type": "output",
+                                        }
+                                    ]
+                                }
+                            },
+                        }
+                    },
+                )
+            if url.endswith("/view"):
+                assert params["filename"] == "ComfyUI_Wan_00001.mp4"
+                return FakeResp(200, content=fake_mp4)
+            raise AssertionError(f"Unexpected GET {url}")
+
+    monkeypatch.setattr("app.integrations.video.providers.httpx.AsyncClient", FakeAsyncClient)
+
+    result = await provider.generate(
+        VideoGenerationRequest(prompt="Cyberpunk drone shot", duration_sec=4.0, aspect_ratio="16:9")
+    )
+    assert history_calls == 2
+    assert result["status"] == "COMPLETED"
+    assert result["operation_id"] == "wan-job-123"
+    assert result["filename"] == "ComfyUI_Wan_00001.mp4"
+    assert result["video_bytes"] == fake_mp4

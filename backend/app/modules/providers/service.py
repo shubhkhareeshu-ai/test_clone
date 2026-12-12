@@ -200,9 +200,14 @@ DEFAULT_PROVIDERS: list[dict] = [
         "provider_id": "comfyui_video",
         "provider_type": "video",
         "model_or_version": "comfyui-wan2.1-ltx",
-        "capabilities": {"async_polling": True, "aspect_ratios": ["16:9", "9:16"], "open_source": True},
+        "capabilities": {
+            "async_polling": True,
+            "aspect_ratios": ["16:9", "9:16"],
+            "open_source": True,
+            "local": True,
+        },
         "rate_limits": {"concurrent": 1},
-        "timeout_sec": 180,
+        "timeout_sec": 300,
         "cost_model": {"per_second_usd": 0.0},
         "is_enabled": True,
         "fallback_eligible": True,
@@ -240,6 +245,15 @@ async def ensure_default_providers(db: AsyncSession) -> None:
     gemini_row = existing_rows.get("gemini_primary")
     if gemini_row and gemini_row.model_or_version == "gemini-2.5-flash":
         gemini_row.model_or_version = "gemini-3.5-flash-lite"
+        changed = True
+    # Ensure existing comfyui_video rows expose local=True so the UI shows the Local URL input
+    comfy_vid_row = existing_rows.get("comfyui_video")
+    if comfy_vid_row and not (comfy_vid_row.capabilities or {}).get("local"):
+        caps = dict(comfy_vid_row.capabilities or {})
+        caps["local"] = True
+        comfy_vid_row.capabilities = caps
+        if comfy_vid_row.timeout_sec < 300:
+            comfy_vid_row.timeout_sec = 300
         changed = True
     if changed:
         await db.commit()

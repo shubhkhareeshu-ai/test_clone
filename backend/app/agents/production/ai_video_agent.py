@@ -67,7 +67,7 @@ class AIVideoGenAgent(AgentContract):
                     content_job_id=execution_context.content_job_id,
                     force_live=bool(task_input.get("force_live")),
                 )
-                if gw_res and isinstance(gw_res.result, dict):
+                if gw_res and isinstance(gw_res.result, dict) and gw_res.result.get("video_bytes"):
                     out = gw_res.result
 
             # In live mode, if no AI video generator produced binary video bytes, fall back cleanly to

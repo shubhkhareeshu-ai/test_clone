@@ -311,7 +311,17 @@ def build_default_registry() -> ProviderRegistry:
 
     # Video Gen
     reg.register("video", "veo_genai", VeoVideoProvider(api_key=_resolve_key("veo_genai", settings)))
-    reg.register("video", "comfyui_video", ComfyUIVideoProvider(base_url=settings.comfyui_base_url))
+    reg.register(
+        "video",
+        "comfyui_video",
+        ComfyUIVideoProvider(
+            base_url=settings.comfyui_base_url,
+            unet_name=settings.comfyui_wan_unet,
+            clip_name=settings.comfyui_wan_clip,
+            vae_name=settings.comfyui_wan_vae,
+            workflow_path=settings.comfyui_wan_workflow_path,
+        ),
+    )
     reg.register("video", "stub_video", StubVideoProvider())
 
     # Storage (Local fallback or MinIO S3 when connected)
@@ -694,8 +704,24 @@ def _instantiate_live_adapter(cfg: ProviderConfig, settings: Settings, reg: Prov
         )
     if pid == "comfyui_image" and base_url:
         return ComfyUIImageProvider(base_url=base_url)
-    if pid == "comfyui_video" and base_url:
-        return ComfyUIVideoProvider(base_url=base_url)
+    if pid == "comfyui_video":
+        model_override = (cfg.model_or_version or "").strip()
+        unet_name = (
+            model_override
+            if model_override.lower().endswith((".safetensors", ".gguf", ".ckpt", ".pt"))
+            else str(caps.get("unet_name") or settings.comfyui_wan_unet)
+        )
+        return ComfyUIVideoProvider(
+            base_url=base_url or settings.comfyui_base_url,
+            unet_name=unet_name,
+            clip_name=str(caps.get("clip_name") or settings.comfyui_wan_clip),
+            vae_name=str(caps.get("vae_name") or settings.comfyui_wan_vae),
+            workflow_template=(
+                caps.get("workflow_template") if isinstance(caps.get("workflow_template"), dict) else None
+            ),
+            workflow_path=settings.comfyui_wan_workflow_path,
+            timeout_sec=float(cfg.timeout_sec or 300),
+        )
     return reg.get(cfg.provider_type, pid)
 
 
@@ -820,7 +846,14 @@ async def test_provider_live(
                     resp = await client.get(f"{base}/system_stats")
                 if resp.status_code >= 400:
                     raise ProviderCallError("outage", f"ComfyUI error ({resp.status_code})", resp.status_code)
-                preview = f"ComfyUI online at {base}"
+                is_json = resp.headers.get("content-type", "").startswith("application/json")
+                stats_json = resp.json() if is_json else {}
+                devices = stats_json.get("devices") if isinstance(stats_json, dict) else None
+                if isinstance(devices, list) and devices and isinstance(devices[0], dict):
+                    gpu_name = str(devices[0].get("name") or "GPU")
+                    preview = f"ComfyUI online at {base} ({gpu_name})"
+                else:
+                    preview = f"ComfyUI online at {base}"
             else:
                 preview = "Stub video ready"
         else:

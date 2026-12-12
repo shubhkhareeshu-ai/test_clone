@@ -460,7 +460,11 @@ export function ProvidersPage() {
                       {isLocal ? (
                         <input
                           type="text"
-                          placeholder="Local URL (e.g. http://localhost:11434)"
+                          placeholder={
+                            p.provider_id.startsWith("comfyui")
+                              ? "ComfyUI URL (e.g. http://127.0.0.1:8188)"
+                              : "Local URL (e.g. http://localhost:11434)"
+                          }
                           value={baseUrlInput}
                           onChange={(e) => setBaseUrlInput(e.target.value)}
                           className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white"
